@@ -9,7 +9,17 @@ from urllib.parse import urlparse, parse_qs
 from backend.schemas import PayloadType
 
 URL_REGEX = re.compile(
-    r"^(https?://|(?:www\.)|(?:[a-zA-Z0-9-]+\.(?:com|org|in|net|xyz|top|ru|io|site|online|club|biz)))",
+    r"^(https?://|(?:www\.)|"
+    r"(?:[a-zA-Z0-9-]+\.)+(?:com|org|in|net|xyz|top|ru|io|site|online|club|biz|"
+    r"tk|ml|ga|cf|gq|cc|info|loan|work|cn|vn|me|co|ai|gov|edu|ly|gg|to|link|shop|click|app|dev|vip|store|tech)(?:[:/?#]|$)|"
+    r"(?:\d{1,3}\.){3}\d{1,3}(?:[:/?#]|$))",
+    re.IGNORECASE
+)
+
+EMBEDDED_URL_REGEX = re.compile(
+    r"(https?://\S+|(?:www\.)\S+|"
+    r"(?:[a-zA-Z0-9-]+\.)+(?:com|org|in|net|xyz|top|ru|io|site|online|club|biz|"
+    r"tk|ml|ga|cf|gq|cc|info|loan|work|cn|vn|me|co|ai|gov|edu|ly|gg|to|link|shop|click|app|dev|vip|store|tech)(?:/\S*)?)",
     re.IGNORECASE
 )
 
@@ -139,8 +149,10 @@ class QRPayloadRouter:
             embedded_url = None
             if "url" in query_params:
                 embedded_url = query_params["url"]
-            elif "tn" in query_params and URL_REGEX.search(query_params["tn"]):
-                embedded_url = query_params["tn"]
+            elif "tn" in query_params:
+                match = EMBEDDED_URL_REGEX.search(query_params["tn"])
+                if match:
+                    embedded_url = match.group(0)
 
             payee_vpa = query_params.get("pa", "").strip()
             payee_name = query_params.get("pn", "").strip()
@@ -164,9 +176,9 @@ class QRPayloadRouter:
                 "warnings": warnings
             }
 
-        # CASE 3: Plain text matching domain pattern (e.g. upiqr.in/pay or bit.ly/claim or google.com)
-        elif URL_REGEX.search(clean_text):
-            normalized_url = clean_text if clean_text.startswith("http") else f"https://{clean_text}"
+        # CASE 3: Plain text matching domain or IP pattern (excluding VPAs with '@' in host segment)
+        elif URL_REGEX.search(clean_text) and "@" not in clean_text.split("/")[0]:
+            normalized_url = clean_text if clean_text.startswith(("http://", "https://")) else f"https://{clean_text}"
             return cls._dissect_url(normalized_url)
 
         # CASE 4: Plain VPA string without upi:// scheme (e.g. merchant@icici)

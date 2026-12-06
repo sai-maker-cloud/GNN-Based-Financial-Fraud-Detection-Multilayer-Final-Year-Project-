@@ -9,6 +9,7 @@ import com.jagnn.fraudshield.data.model.MerchantDto
 import com.jagnn.fraudshield.data.model.MerchantRegisterRequest
 import com.jagnn.fraudshield.data.model.QRAnalyzeRequest
 import com.jagnn.fraudshield.data.model.QRAnalyzeResponse
+import com.jagnn.fraudshield.utils.UPIIntentHandler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -155,58 +156,135 @@ class FraudRepository {
     }
 
     private fun performLocalFallbackAnalysis(qrData: String): QRAnalyzeResponse {
-        val lower = qrData.lowercase()
-        return when {
-            lower.contains("mode=01") || lower.contains("collect") -> {
-                QRAnalyzeResponse(
-                    decision = "BLOCK",
-                    riskScore = 0.95f,
-                    payloadType = "COLLECT_SCAM",
-                    reasons = listOf("On-device shield: Reverse collect request scam detected!"),
-                    clientAction = ClientActionDto(allowProceed = false, showWarning = false, warningMessage = "Collect request scam blocked.")
-                )
-            }
-            lower.startsWith("http://") || lower.endsWith(".tk") || lower.endsWith(".ml") -> {
-                QRAnalyzeResponse(
-                    decision = "BLOCK",
-                    riskScore = 0.92f,
-                    payloadType = "PHISHING_URL",
-                    reasons = listOf("On-device perimeter: Insecure or suspicious web domain embedded in QR."),
-                    clientAction = ClientActionDto(allowProceed = false, showWarning = false, warningMessage = "Malicious URL blocked.")
-                )
-            }
-            lower.startsWith("upi://") -> {
-                val hasMerchantCode = lower.contains("mc=") || lower.contains("sign=") || lower.contains("orgid=")
-                val isKnownMerchant = lower.contains("sharma_kirana@icici") || lower.contains("dmart_retail@hdfc")
-                if (hasMerchantCode || isKnownMerchant) {
-                    QRAnalyzeResponse(
-                        decision = "ALLOW",
-                        riskScore = 0.08f,
-                        payloadType = "UPI_PAY",
-                        reasons = listOf("Standard business merchant UPI payment intent verified."),
-                        clientAction = ClientActionDto(allowProceed = true, showWarning = false)
-                    )
-                } else {
-                    QRAnalyzeResponse(
-                        decision = "WARN",
-                        riskScore = 0.45f,
-                        payloadType = "UPI",
-                        summaryReason = "Offline Caution — Personal Account QR: No merchant business code (MCC). Confirm shopkeeper name before paying.",
-                        reasons = listOf("No business Merchant Category Code (mc=) present. Verify this wasn't pasted over a shop QR."),
-                        clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Unverified Personal QR: Verify recipient name matches the shopkeeper.")
-                    )
-                }
-            }
-            else -> {
+        val trimmed = qrData.trim()
+        val lower = trimmed.lowercase()
+
+        // 1. Reverse-collect UPI scam trap
+        if (lower.contains("mode=01") || lower.contains("mode=collect") || lower.startsWith("upi://collect")) {
+            return QRAnalyzeResponse(
+                decision = "BLOCK",
+                riskScore = 0.95f,
+                payloadType = "COLLECT_SCAM",
+                summaryReason = "On-device shield: Reverse collect request scam detected!",
+                reasons = listOf("On-device shield: Reverse collect request scam detected!"),
+                clientAction = ClientActionDto(allowProceed = false, showWarning = false, warningMessage = "Collect request scam blocked.")
+            )
+        }
+
+        // 2. UPI / Payment payloads (upi:// or plain VPA)
+        val isPlainVpa = !trimmed.contains("=") && trimmed.contains("@") && !trimmed.contains(" ") && !UPIIntentHandler.isWebUrl(trimmed)
+        if (lower.startsWith("upi://") || isPlainVpa) {
+            val hasMerchantCode = lower.contains("mc=") || lower.contains("sign=") || lower.contains("orgid=")
+            val isKnownMerchant = lower.contains("sharma_kirana@icici") || lower.contains("dmart_retail@hdfc")
+            return if (hasMerchantCode || isKnownMerchant) {
                 QRAnalyzeResponse(
                     decision = "ALLOW",
-                    riskScore = 0.02f,
-                    payloadType = "PLAIN_TEXT",
-                    reasons = listOf("Informational QR payload."),
+                    riskScore = 0.08f,
+                    payloadType = "UPI_PAY",
+                    reasons = listOf("Standard business merchant UPI payment intent verified."),
                     clientAction = ClientActionDto(allowProceed = true, showWarning = false)
+                )
+            } else {
+                QRAnalyzeResponse(
+                    decision = "WARN",
+                    riskScore = 0.45f,
+                    payloadType = "UPI",
+                    summaryReason = "Offline Caution — Personal Account QR: No merchant business code (MCC). Confirm shopkeeper name before paying.",
+                    reasons = listOf("No business Merchant Category Code (mc=) present. Verify this wasn't pasted over a shop QR."),
+                    clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Unverified Personal QR: Verify recipient name matches the shopkeeper.")
                 )
             }
         }
+
+        // 3. Normal & Phishing Web URLs (when backend is unreachable)
+        if (UPIIntentHandler.isWebUrl(trimmed)) {
+            val normalizedUrl = if (lower.startsWith("http://") || lower.startsWith("https://")) trimmed else "https://$trimmed"
+            val parsed = Uri.parse(normalizedUrl)
+            val host = (parsed.host ?: "").lowercase().substringBefore(":")
+            val tld = host.substringAfterLast(".", "")
+
+            val trustedDomains = setOf(
+                "google.com", "google.co.in", "youtube.com", "youtu.be", "wikipedia.org",
+                "github.com", "microsoft.com", "apple.com", "amazon.in", "amazon.com",
+                "flipkart.com", "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com",
+                "axisbank.com", "kotak.com", "paytm.com", "phonepe.com", "npci.org.in",
+                "bhimupi.org.in", "uidai.gov.in", "irctc.co.in", "india.gov.in"
+            )
+            val isTrustedHost = trustedDomains.any { host == it || host.endsWith(".$it") } ||
+                tld in setOf("gov", "edu") || host.endsWith(".gov.in") || host.endsWith(".ac.in")
+
+            if (isTrustedHost && !lower.startsWith("http://")) {
+                return QRAnalyzeResponse(
+                    decision = "ALLOW",
+                    riskScore = 0.04f,
+                    payloadType = "URL",
+                    targetEntity = host,
+                    summaryReason = "Offline Safeguard: Recognized trusted domain ($host).",
+                    reasons = listOf("Authoritative trusted domain verified on-device."),
+                    clientAction = ClientActionDto(allowProceed = true, showWarning = false)
+                )
+            }
+
+            val suspiciousTlds = setOf(
+                "xyz", "top", "ru", "work", "club", "biz", "cn", "vn",
+                "cc", "tk", "ml", "ga", "cf", "gq", "info", "loan", "site", "online", "click", "vip"
+            )
+            val brands = listOf("paypal", "apple", "google", "paytm", "sbi", "hdfc", "icici", "phonepe", "amazon", "microsoft", "netflix")
+            val lureTokens = listOf("login", "verify", "update", "bank", "account", "secure", "kyc", "otp", "password", "confirm", "refund", "billing")
+
+            val hasSuspiciousTld = tld in suspiciousTlds
+            val isIpHost = Regex("^(?:\\d{1,3}\\.){3}\\d{1,3}$").matches(host)
+            val hasAtUserInfo = parsed.userInfo != null || trimmed.substringBefore("/").contains("@")
+            val isCleartextHttp = lower.startsWith("http://")
+            val hasBrandSpoof = brands.any { lower.contains(it) } && (host.count { it == '-' } >= 1 || lureTokens.any { lower.contains(it) })
+            val hyphenCount = host.count { it == '-' }
+
+            return when {
+                hasSuspiciousTld || isIpHost || hasAtUserInfo || hasBrandSpoof || (isCleartextHttp && lureTokens.any { lower.contains(it) }) -> {
+                    QRAnalyzeResponse(
+                        decision = "BLOCK",
+                        riskScore = 0.92f,
+                        payloadType = "URL",
+                        targetEntity = host.ifEmpty { trimmed },
+                        summaryReason = "On-device shield: High-risk phishing URL pattern detected ($host).",
+                        reasons = listOf("On-device perimeter detected suspicious TLD, IP host, cleartext link, or brand spoofing."),
+                        clientAction = ClientActionDto(allowProceed = false, showWarning = false, warningMessage = "Malicious URL blocked.")
+                    )
+                }
+                isCleartextHttp || hyphenCount >= 2 || lureTokens.any { lower.contains(it) } -> {
+                    QRAnalyzeResponse(
+                        decision = "WARN",
+                        riskScore = 0.60f,
+                        payloadType = "URL",
+                        targetEntity = host.ifEmpty { trimmed },
+                        summaryReason = "Offline Caution: Unverified web link ($host) uses insecure HTTP or login keywords.",
+                        reasons = listOf("Backend offline: Verify website authenticity carefully before opening."),
+                        clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Unverified link detected offline. Proceed with caution.")
+                    )
+                }
+                else -> {
+                    QRAnalyzeResponse(
+                        decision = "WARN",
+                        riskScore = 0.45f,
+                        payloadType = "URL",
+                        targetEntity = host.ifEmpty { trimmed },
+                        summaryReason = "Offline Caution: Unverified domain ($host). Backend server is offline for full ML check.",
+                        reasons = listOf("Connect backend server for full PhishTank & Random Forest URL verification."),
+                        clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Domain unverified offline. Confirm before opening.")
+                    )
+                }
+            }
+        }
+
+        // 4. Non-URL, non-payment plain text (Wi-Fi config, plain notes, etc.)
+        return QRAnalyzeResponse(
+            decision = "WARN",
+            riskScore = 0.42f,
+            payloadType = "UNKNOWN",
+            summaryReason = "Unrecognized QR format: Plain text payload (neither a UPI payment nor a web URL).",
+            reasons = listOf("Informational plain text QR payload — verify content before acting."),
+            clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Unrecognized plain text QR payload.")
+        )
     }
 
     fun parseUpiParams(qrData: String): Map<String, String> {

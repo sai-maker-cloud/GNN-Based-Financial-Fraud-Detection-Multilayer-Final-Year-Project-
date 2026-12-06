@@ -1,5 +1,8 @@
 package com.jagnn.fraudshield.utils
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -8,25 +11,50 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 
+enum class UpiLaunchOutcome {
+    SUCCESS,
+    SUBMITTED,
+    FAILED_OR_CANCELLED
+}
+
 object UPIIntentHandler {
+
+    private val KNOWN_UPI_APPS = listOf(
+        "com.google.android.apps.nbu.paisa.user",
+        "com.phonepe.app",
+        "net.one97.paytm",
+        "in.org.npci.upiapp",
+        "in.amazon.mShop.android.shopping",
+        "com.whatsapp",
+        "com.dreamplug.androidapp",
+        "com.naviapp",
+        "money.super.upi"
+    )
+
+    private val WEB_URL_REGEX = Regex(
+        "^(?:https?://|www\\.|" +
+            "(?:[a-zA-Z0-9-]+\\.)+(?:com|org|in|net|xyz|top|ru|io|site|online|club|biz|" +
+            "tk|ml|ga|cf|gq|cc|info|loan|work|cn|vn|me|co|ai|gov|edu|ly|gg|to|link|shop|click|app|dev|vip|store|tech)(?:[:/?#]|$)|" +
+            "(?:\\d{1,3}\\.){3}\\d{1,3}(?:[:/?#]|$))",
+        RegexOption.IGNORE_CASE
+    )
 
     /**
      * Inspects a string to determine if it is a Web URL rather than a pure UPI scheme.
      */
     fun isWebUrl(text: String): Boolean {
         val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.contains(" ")) return false
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             return true
         }
         if (trimmed.startsWith("www.", ignoreCase = true)) {
             return true
         }
-        // Match domain-like string without spaces and without '@' (distinguishing from email/VPA)
-        return !trimmed.contains(" ") && !trimmed.contains("@") &&
-                (trimmed.contains(".com") || trimmed.contains(".in") || trimmed.contains(".org") ||
-                 trimmed.contains(".net") || trimmed.contains(".io") || trimmed.contains(".co") ||
-                 trimmed.contains(".ai") || trimmed.contains(".gov") || trimmed.contains(".edu") ||
-                 trimmed.contains(".xyz") || trimmed.contains(".me") || trimmed.contains(".club"))
+        // Distinguish plain UPI VPA (user.name@bank) from web URLs (razorpay.me/@user has '@' after '/')
+        val hostPart = trimmed.substringBefore("/")
+        if (hostPart.contains("@")) return false
+        return WEB_URL_REGEX.containsMatchIn(trimmed)
     }
 
     /**
@@ -141,12 +169,134 @@ object UPIIntentHandler {
     }
 
     /**
-     * Safely redirects to installed UPI payment apps (Google Pay, PhonePe, Paytm, BHIM).
-     * Directly launches the default or single installed UPI app without extra prompts,
-     * or shows a UPI app chooser (explicitly excluding FraudShield to prevent loops).
-     * Enforces strict device-level blacklist interception: if blacklisted, payment app is NEVER opened!
+     * Extracts and cleans the Payee VPA (e.g. shop@okicici) from a UPI URI, payment URL, or plain VPA.
      */
-    fun launchUpiPayment(context: Context, rawQrOrUpiString: String) {
+    fun extractPayeeVpa(rawPayload: String): String? {
+        val trimmed = rawPayload.trim()
+        if (trimmed.isEmpty()) return null
+
+        val candidate = when {
+            trimmed.startsWith("upi://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> {
+                val parsed = Uri.parse(trimmed)
+                parsed.getQueryParameter("pa")?.trim()
+            }
+            trimmed.contains("pa=", ignoreCase = true) -> {
+                Uri.parse("upi://pay?$trimmed").getQueryParameter("pa")?.trim()
+            }
+            !trimmed.contains("=") && trimmed.contains("@") && !trimmed.contains(" ") -> trimmed
+            else -> null
+        } ?: return null
+
+        val cleanVpa = Uri.decode(candidate).replace("\\s+".toRegex(), "")
+        return if (cleanVpa.contains("@") && cleanVpa.length >= 4) cleanVpa else null
+    }
+
+    /**
+     * Copies the verified payee VPA to the Android clipboard so the user can paste & pay
+     * in Google Pay / PhonePe even if NPCI restricts third-party ACTION_VIEW intents for P2P/Static QRs.
+     */
+    fun copyVpaToClipboard(context: Context, rawPayloadOrVpa: String): String? {
+        val vpa = extractPayeeVpa(rawPayloadOrVpa) ?: return null
+        return try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Verified UPI ID", vpa))
+            vpa
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Builds a sanitized NPCI-compatible `upi://` URI.
+     * - Fixes `%40` encoding inside `pa=` (keeps literal `@`, preventing "Incorrect UPI ID" errors)
+     * - Normalizes uppercase `UPI://` scheme to `upi://`
+     * - Preserves cryptographic `sign=` intact when present; otherwise removes conflicting static-scan flags
+     */
+    fun buildSanitizedUpiUri(rawQrOrUpiString: String): Uri? {
+        val trimmed = rawQrOrUpiString.trim()
+        if (trimmed.isEmpty()) return null
+
+        // Plain VPA address (e.g., merchant@icici) -> keep '@' unencoded!
+        if (!trimmed.contains("=") && trimmed.contains("@") && !trimmed.contains(" ") && !isWebUrl(trimmed)) {
+            val cleanVpa = Uri.decode(trimmed).replace("\\s+".toRegex(), "")
+            return Uri.parse("upi://pay?pa=${Uri.encode(cleanVpa, "@._-")}&cu=INR")
+        }
+
+        val rawUpiString = when {
+            trimmed.startsWith("upi://", ignoreCase = true) -> {
+                "upi://" + trimmed.substring(6)
+            }
+            (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) &&
+                (trimmed.contains("pa=", ignoreCase = true) || trimmed.contains("pn=", ignoreCase = true)) -> {
+                val parsed = Uri.parse(trimmed)
+                val query = parsed.encodedQuery
+                if (!query.isNullOrEmpty() && query.contains("pa=", ignoreCase = true)) {
+                    "upi://pay?$query"
+                } else {
+                    return null
+                }
+            }
+            isWebUrl(trimmed) -> return null
+            trimmed.contains("pa=", ignoreCase = true) -> "upi://pay?$trimmed"
+            else -> return null
+        }
+
+        val parsed = Uri.parse(rawUpiString)
+        val rawQuery = parsed.encodedQuery ?: return parsed
+        val hasSignature = parsed.queryParameterNames.any { it.equals("sign", ignoreCase = true) }
+
+        // If gateway signature is present, never reorder or drop signed params; only normalize UPI scheme and %40 in pa=
+        if (hasSignature) {
+            val fixedQuery = rawQuery.replace(Regex("(?i)(^|&)pa=([^&]+)")) { match ->
+                val prefix = match.groupValues[1]
+                val decodedVpa = Uri.decode(match.groupValues[2]).replace("\\s+".toRegex(), "")
+                "${prefix}pa=${Uri.encode(decodedVpa, "@._-")}"
+            }
+            val authority = parsed.authority?.lowercase() ?: "pay"
+            return Uri.parse("upi://$authority?$fixedQuery")
+        }
+
+        // Unsigned / P2P / static QR: rebuild clean intent query with literal '@' and without camera-only flags
+        val cleanParams = linkedMapOf<String, String>()
+        val allowedParams = listOf("pa", "pn", "mc", "tr", "tid", "am", "cu", "tn", "mam", "url")
+        for (key in allowedParams) {
+            val valStr = parsed.getQueryParameter(key)?.trim()
+            if (!valStr.isNullOrEmpty()) {
+                cleanParams[key] = if (key == "pa") {
+                    Uri.decode(valStr).replace("\\s+".toRegex(), "")
+                } else {
+                    valStr
+                }
+            }
+        }
+
+        if (!cleanParams.containsKey("pa")) {
+            return parsed
+        }
+        if (!cleanParams.containsKey("cu")) {
+            cleanParams["cu"] = "INR"
+        }
+
+        val encodedQuery = cleanParams.entries.joinToString("&") { (k, v) ->
+            val encodedVal = if (k == "pa") Uri.encode(v, "@._-") else Uri.encode(v)
+            "$k=$encodedVal"
+        }
+        val authority = if (parsed.authority.equals("collect", ignoreCase = true)) "collect" else "pay"
+        return Uri.parse("upi://$authority?$encodedQuery")
+    }
+
+    /**
+     * Builds the Android Intent for launching a UPI payment app.
+     * Note: `useNewTaskFlag` MUST be false when launching via `ActivityResultLauncher` so Google Pay
+     * receives our valid `callingPackage` per NPCI Android Intent requirements and returns payment status.
+     */
+    fun buildUpiLaunchIntent(
+        context: Context,
+        rawQrOrUpiString: String,
+        useNewTaskFlag: Boolean = false
+    ): Intent? {
         val trimmed = rawQrOrUpiString.trim()
         if (com.jagnn.fraudshield.data.repository.DeviceBlacklistManager.isBlocked(trimmed)) {
             Toast.makeText(
@@ -154,119 +304,57 @@ object UPIIntentHandler {
                 "🔒 Hard Blocked: This transaction target is permanently blacklisted on this device.",
                 Toast.LENGTH_LONG
             ).show()
-            return
+            return null
         }
 
-        try {
-            val uri = when {
-                trimmed.startsWith("upi://", ignoreCase = true) -> Uri.parse(trimmed)
-                // If it's a web URL containing UPI parameters (e.g., https://.../pay?pa=abc@upi&am=100)
-                (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) &&
-                        (trimmed.contains("pa=", ignoreCase = true) || trimmed.contains("pn=", ignoreCase = true)) -> {
-                    val parsed = Uri.parse(trimmed)
-                    val query = parsed.query
-                    if (!query.isNullOrEmpty() && query.contains("pa=", ignoreCase = true)) {
-                        Uri.parse("upi://pay?$query")
-                    } else {
-                        launchSafeUrl(context, trimmed)
-                        return
-                    }
-                }
-                isWebUrl(trimmed) -> {
-                    launchSafeUrl(context, trimmed)
-                    return
-                }
-                // Plain VPA address (e.g., merchant@icici)
-                !trimmed.contains("=") && trimmed.contains("@") -> {
-                    Uri.parse("upi://pay?pa=${Uri.encode(trimmed)}")
-                }
-                else -> Uri.parse("upi://pay?$trimmed")
+        val uri = buildSanitizedUpiUri(trimmed)
+        if (uri == null) {
+            if (isWebUrl(trimmed) || trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+                launchSafeUrl(context, trimmed)
+            } else {
+                Toast.makeText(context, "Invalid payment payload format.", Toast.LENGTH_SHORT).show()
+            }
+            return null
+        }
+
+        val baseIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            if (useNewTaskFlag) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        val pm = context.packageManager
+
+        // 1. Check if user already has an external default UPI app
+        val resolvedDefault = pm.resolveActivity(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val defaultPkg = resolvedDefault?.activityInfo?.packageName
+        if (defaultPkg != null &&
+            defaultPkg != context.packageName &&
+            defaultPkg != "android" &&
+            !defaultPkg.contains("resolver", ignoreCase = true)
+        ) {
+            return Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(defaultPkg)
+                if (useNewTaskFlag) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+
+        // 2. Query installed UPI apps excluding FraudShield itself
+        val upiActivities = pm.queryIntentActivities(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            .filter {
+                val pkg = it.activityInfo.packageName
+                pkg != context.packageName && pkg != "android"
             }
 
-            val baseIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (upiActivities.size == 1) {
+            val singlePkg = upiActivities.first().activityInfo.packageName
+            return Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(singlePkg)
+                if (useNewTaskFlag) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+        }
 
-            val pm = context.packageManager
-
-            // 1. Check if the user already has an external default UPI app (and it's not FraudShield/Android resolver)
-            val resolvedDefault = pm.resolveActivity(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
-            val defaultPkg = resolvedDefault?.activityInfo?.packageName
-            if (defaultPkg != null &&
-                defaultPkg != context.packageName &&
-                defaultPkg != "android" &&
-                !defaultPkg.contains("resolver", ignoreCase = true)
-            ) {
-                val directIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    setPackage(defaultPkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(directIntent)
-                return
-            }
-
-            // 2. Query all installed UPI apps excluding FraudShield itself
-            val upiActivities = pm.queryIntentActivities(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
-                .filter {
-                    val pkg = it.activityInfo.packageName
-                    pkg != context.packageName && pkg != "android"
-                }
-
-            if (upiActivities.size == 1) {
-                // Only one UPI app installed -> launch it directly!
-                val singlePkg = upiActivities.first().activityInfo.packageName
-                val directIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    setPackage(singlePkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(directIntent)
-                return
-            }
-
-            if (upiActivities.isNotEmpty()) {
-                // Multiple UPI apps installed -> open chooser excluding FraudShield
-                val chooser = Intent.createChooser(baseIntent, "Pay with UPI").apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    val selfComponent = ComponentName(
-                        context.packageName,
-                        "com.jagnn.fraudshield.MainActivity"
-                    )
-                    chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
-                }
-                context.startActivity(chooser)
-                return
-            }
-
-            // 3. Fallback: probe popular Indian UPI apps explicitly
-            val knownUpiApps = listOf(
-                "com.google.android.apps.nbu.paisa.user",
-                "com.phonepe.app",
-                "net.one97.paytm",
-                "in.org.npci.upiapp",
-                "in.amazon.mShop.android.shopping",
-                "com.whatsapp",
-                "com.dreamplug.androidapp",
-                "com.naviapp",
-                "money.super.upi"
-            )
-            for (pkg in knownUpiApps) {
-                try {
-                    val pkgIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                        setPackage(pkg)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    if (pkgIntent.resolveActivity(pm) != null) {
-                        context.startActivity(pkgIntent)
-                        return
-                    }
-                } catch (_: Exception) {}
-            }
-
-            // 4. Last resort chooser (excluding FraudShield)
+        if (upiActivities.isNotEmpty()) {
             val chooser = Intent.createChooser(baseIntent, "Pay with UPI").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (useNewTaskFlag) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 val selfComponent = ComponentName(
@@ -275,9 +363,95 @@ object UPIIntentHandler {
                 )
                 chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
             }
-            context.startActivity(chooser)
+            return chooser
+        }
+
+        // 3. Fallback: probe popular Indian UPI apps explicitly
+        for (pkg in KNOWN_UPI_APPS) {
+            try {
+                val pkgIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage(pkg)
+                    if (useNewTaskFlag) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (pkgIntent.resolveActivity(pm) != null) {
+                    return pkgIntent
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 4. Last resort chooser (excluding FraudShield)
+        val chooser = Intent.createChooser(baseIntent, "Pay with UPI").apply {
+            if (useNewTaskFlag) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val selfComponent = ComponentName(
+                context.packageName,
+                "com.jagnn.fraudshield.MainActivity"
+            )
+            chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
+        }
+        return chooser
+    }
+
+    /**
+     * Parses NPCI UPI Intent result extras returned via ActivityResultLauncher.
+     */
+    fun parseUpiResultStatus(resultCode: Int, data: Intent?): UpiLaunchOutcome {
+        val rawResponse = (
+            data?.getStringExtra("response")
+                ?: data?.getStringExtra("Status")
+                ?: data?.getStringExtra("status")
+                ?: ""
+            ).uppercase()
+
+        return when {
+            rawResponse.contains("STATUS=SUCCESS") || rawResponse == "SUCCESS" -> UpiLaunchOutcome.SUCCESS
+            rawResponse.contains("STATUS=SUBMITTED") || rawResponse == "SUBMITTED" -> UpiLaunchOutcome.SUBMITTED
+            resultCode == Activity.RESULT_OK && rawResponse.isEmpty() -> UpiLaunchOutcome.SUCCESS
+            else -> UpiLaunchOutcome.FAILED_OR_CANCELLED
+        }
+    }
+
+    /**
+     * Opens Google Pay (or another installed UPI app) cleanly on its home screen so the user
+     * can paste the verified VPA via "Pay UPI ID" when direct P2P/Static intents are blocked by NPCI.
+     */
+    fun openUpiAppHome(
+        context: Context,
+        preferredPackage: String = "com.google.android.apps.nbu.paisa.user"
+    ): Boolean {
+        val pm = context.packageManager
+        val candidates = listOf(preferredPackage) + KNOWN_UPI_APPS.filter { it != preferredPackage }
+        for (pkg in candidates) {
+            try {
+                val launchIntent = pm.getLaunchIntentForPackage(pkg)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launchIntent)
+                    return true
+                }
+            } catch (_: Exception) {}
+        }
+        Toast.makeText(context, "No UPI payment application found on device.", Toast.LENGTH_LONG).show()
+        return false
+    }
+
+    /**
+     * Safely redirects to installed UPI payment apps (Google Pay, PhonePe, Paytm, BHIM).
+     * Automatically copies the verified UPI ID to the clipboard and adds `FLAG_ACTIVITY_NEW_TASK`
+     * only when launched outside an Activity context.
+     */
+    fun launchUpiPayment(context: Context, rawQrOrUpiString: String) {
+        val trimmed = rawQrOrUpiString.trim()
+        try {
+            copyVpaToClipboard(context, trimmed)
+            val intent = buildUpiLaunchIntent(
+                context = context,
+                rawQrOrUpiString = trimmed,
+                useNewTaskFlag = context !is Activity
+            ) ?: return
+            context.startActivity(intent)
         } catch (e: Exception) {
-            // Fallback to browser if it was an HTTP URL
             if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
                 launchSafeUrl(context, trimmed)
             } else {

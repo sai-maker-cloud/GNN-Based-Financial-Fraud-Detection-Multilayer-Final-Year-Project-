@@ -2,9 +2,12 @@ package com.jagnn.fraudshield
 
 import android.content.Context
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.*
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -36,6 +39,7 @@ import com.jagnn.fraudshield.ui.viewmodel.ScannerViewModelFactory
 import com.jagnn.fraudshield.data.repository.DeviceBlacklistManager
 import com.jagnn.fraudshield.utils.LocaleHelper
 import com.jagnn.fraudshield.utils.UPIIntentHandler
+import com.jagnn.fraudshield.utils.UpiLaunchOutcome
 
 class MainActivity : ComponentActivity() {
 
@@ -100,6 +104,65 @@ class MainActivity : ComponentActivity() {
                         val uiState by scannerViewModel.uiState.collectAsState()
                         val navBackStackEntry by navController.currentBackStackEntryAsState()
                         val currentRoute = navBackStackEntry?.destination?.route
+
+                        // Lifecycle-safe UPI payment launcher (retains Activity callingPackage per NPCI Intent spec)
+                        var pendingUpiPayload by remember { mutableStateOf<String?>(null) }
+                        var npciFallbackVpa by remember { mutableStateOf<String?>(null) }
+
+                        val upiPaymentLauncher = rememberLauncherForActivityResult(
+                            contract = ActivityResultContracts.StartActivityForResult()
+                        ) { result ->
+                            val outcome = UPIIntentHandler.parseUpiResultStatus(result.resultCode, result.data)
+                            val fallbackVpa = pendingUpiPayload?.let { UPIIntentHandler.extractPayeeVpa(it) }
+                            pendingUpiPayload = null
+
+                            when (outcome) {
+                                UpiLaunchOutcome.SUCCESS -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "✅ UPI payment completed successfully!",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                UpiLaunchOutcome.SUBMITTED -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "⏳ Payment submitted. Check your UPI app for status.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                UpiLaunchOutcome.FAILED_OR_CANCELLED -> {
+                                    if (fallbackVpa != null) {
+                                        UPIIntentHandler.copyVpaToClipboard(this@MainActivity, fallbackVpa)
+                                        npciFallbackVpa = fallbackVpa
+                                    }
+                                }
+                            }
+                        }
+
+                        fun launchVerifiedUpiWithResult(payload: String) {
+                            val copiedVpa = UPIIntentHandler.copyVpaToClipboard(this@MainActivity, payload)
+                            val intent = UPIIntentHandler.buildUpiLaunchIntent(
+                                context = this@MainActivity,
+                                rawQrOrUpiString = payload,
+                                useNewTaskFlag = false
+                            ) ?: return
+                            try {
+                                pendingUpiPayload = payload
+                                upiPaymentLauncher.launch(intent)
+                            } catch (e: Exception) {
+                                pendingUpiPayload = null
+                                if (copiedVpa != null) {
+                                    npciFallbackVpa = copiedVpa
+                                } else {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Could not launch UPI app directly.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
 
                         Box(modifier = Modifier.fillMaxSize()) {
                             NavHost(
@@ -175,6 +238,9 @@ class MainActivity : ComponentActivity() {
                                             baseUrl = backendUrl
                                         )
                                     },
+                                    onLaunchUpiPayment = { payload ->
+                                        launchVerifiedUpiWithResult(payload)
+                                    },
                                     onDismiss = { scannerViewModel.dismissResult() }
                                 )
                             }
@@ -216,6 +282,62 @@ class MainActivity : ComponentActivity() {
                                     confirmButton = {
                                         Button(onClick = { scannerViewModel.dismissResult() }) {
                                             Text("OK")
+                                        }
+                                    }
+                                )
+                            }
+
+                            // NPCI Direct-Intent Recovery Dialog (handles GPay P2P / Static QR Intent restriction)
+                            val fallbackVpa = npciFallbackVpa
+                            if (fallbackVpa != null) {
+                                AlertDialog(
+                                    onDismissRequest = { npciFallbackVpa = null },
+                                    title = {
+                                        Text(
+                                            text = "Pay Safely via Verified UPI ID",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    },
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Google Pay blocks direct third-party intents for Personal (P2P) or Static Counter QRs under NPCI security rules (often showing 'Incorrect UPI ID').",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = "Copied Verified UPI ID:\n$fallbackVpa",
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Text(
+                                                text = "Tap 'Open Google Pay' below, choose 'Pay UPI ID or number', and paste to pay safely.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                UPIIntentHandler.copyVpaToClipboard(this@MainActivity, fallbackVpa)
+                                                UPIIntentHandler.openUpiAppHome(this@MainActivity)
+                                                npciFallbackVpa = null
+                                            }
+                                        ) {
+                                            Text("Open Google Pay")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { npciFallbackVpa = null }) {
+                                            Text("Done")
                                         }
                                     }
                                 )

@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Dangerous
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
@@ -41,6 +42,7 @@ fun RiskShieldModal(
     response: QRAnalyzeResponse?,
     rawQr: String,
     onReportThreat: (String, String, String, Float) -> Unit = { _, _, _, _ -> },
+    onLaunchUpiPayment: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     if (response == null) return
@@ -50,19 +52,35 @@ fun RiskShieldModal(
     val riskScore = response.riskScore
     val payloadType = response.payloadType
     val cleanPayload = rawQr.trim()
+    val extractedVpa = remember(cleanPayload) { UPIIntentHandler.extractPayeeVpa(cleanPayload) }
+    val launchUpiAction: (String) -> Unit = { payload ->
+        val copiedVpa = UPIIntentHandler.copyVpaToClipboard(context, payload)
+        if (onLaunchUpiPayment != null) {
+            onLaunchUpiPayment(payload)
+        } else {
+            UPIIntentHandler.launchUpiPayment(context, payload)
+        }
+        if (copiedVpa != null) {
+            Toast.makeText(context, "✅ Verified UPI ID copied: $copiedVpa", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // Determine payload nature:
     // Pure Web URL vs. Payment URL (handled by JA-GNN) vs. pure UPI payment
+    val hasPaymentQueryParam = remember(cleanPayload) {
+        Regex("(?i)(?:^|[?&])(pa|amount|am)=").containsMatchIn(cleanPayload)
+    }
+
     val isPaymentUrl = payloadType.contains("PAYMENT") ||
-            (payloadType.contains("URL") && (cleanPayload.contains("pa=") || cleanPayload.contains("amount=") || cleanPayload.contains("am="))) ||
+            (payloadType.contains("URL") && hasPaymentQueryParam) ||
             (response.summaryReason?.contains("JA-GNN", ignoreCase = true) == true) ||
             (response.displayReasons.any { it.contains("JA-GNN", ignoreCase = true) })
 
     val isPureWebUrl = !isPaymentUrl &&
             !payloadType.contains("UPI") &&
             !cleanPayload.startsWith("upi://", ignoreCase = true) &&
-            !cleanPayload.contains("pa=") &&
-            (payloadType == "URL" || UPIIntentHandler.isWebUrl(cleanPayload))
+            !hasPaymentQueryParam &&
+            (payloadType == "URL" || payloadType == "PHISHING_URL" || UPIIntentHandler.isWebUrl(cleanPayload))
 
     var autoLaunched by remember(response, cleanPayload) { mutableStateOf(false) }
 
@@ -79,8 +97,7 @@ fun RiskShieldModal(
                         Toast.makeText(context, "✅ Verified Safe! Opening Browser...", Toast.LENGTH_SHORT).show()
                         UPIIntentHandler.launchSafeUrl(context, cleanPayload)
                     } else {
-                        Toast.makeText(context, "✅ Verified Safe! Opening Payment Gateway...", Toast.LENGTH_SHORT).show()
-                        UPIIntentHandler.launchUpiPayment(context, cleanPayload)
+                        launchUpiAction(cleanPayload)
                     }
                     onDismiss()
                 }
@@ -323,13 +340,23 @@ fun RiskShieldModal(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
             ) {
-                Text(
-                    text = "Payload: " + if (cleanPayload.length > 55) cleanPayload.take(55) + "…" else cleanPayload,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(8.dp),
-                    maxLines = 1
-                )
+                Column(modifier = Modifier.padding(8.dp)) {
+                    if (extractedVpa != null && decision != "BLOCK") {
+                        Text(
+                            text = "UPI ID: $extractedVpa",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                    }
+                    Text(
+                        text = "Payload: " + if (cleanPayload.length > 55) cleanPayload.take(55) + "…" else cleanPayload,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(20.dp))
@@ -366,7 +393,7 @@ fun RiskShieldModal(
                         // SAFE PAYMENT (UPI or Payment URL): Provide Payment App & Browser Redirection
                         Button(
                             onClick = {
-                                UPIIntentHandler.launchUpiPayment(context, cleanPayload)
+                                launchUpiAction(cleanPayload)
                                 onDismiss()
                             },
                             modifier = Modifier
@@ -472,7 +499,7 @@ fun RiskShieldModal(
                             if (isPureWebUrl) {
                                 UPIIntentHandler.launchSafeUrl(context, cleanPayload)
                             } else {
-                                UPIIntentHandler.launchUpiPayment(context, cleanPayload)
+                                launchUpiAction(cleanPayload)
                             }
                             onDismiss()
                         },
@@ -486,6 +513,34 @@ fun RiskShieldModal(
                             text = if (isPureWebUrl) stringResource(R.string.btn_proceed_link_anyway) else stringResource(R.string.btn_proceed_anyway),
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
                         )
+                    }
+
+                    if (!isPureWebUrl && extractedVpa != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        TextButton(
+                            onClick = {
+                                UPIIntentHandler.copyVpaToClipboard(context, extractedVpa)
+                                Toast.makeText(
+                                    context,
+                                    "📋 Copied $extractedVpa — tap Pay UPI ID & Paste in Google Pay",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                UPIIntentHandler.openUpiAppHome(context)
+                                onDismiss()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Copy UPI ID & Open Google Pay",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
                     }
                 }
 
