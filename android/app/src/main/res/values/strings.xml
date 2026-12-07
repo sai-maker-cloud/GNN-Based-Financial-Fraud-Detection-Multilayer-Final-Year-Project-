@@ -88,7 +88,7 @@
     <string name="detected_threats">Explainable AI Analysis</string>
 
     <!-- Scanner Screen -->
-    <string name="scanner_instruction">Align any payment QR code inside the frame</string>
+    <string name="scanner_instruction">Align any payment or URL QR code inside the frame</string>
     <string name="scanner_flash">Flash</string>
     <string name="scanner_gallery">Gallery</string>
     <string name="scanner_analyzing">Analyzing with JA-GNN Graph &amp; Threat Intelligence…</string>

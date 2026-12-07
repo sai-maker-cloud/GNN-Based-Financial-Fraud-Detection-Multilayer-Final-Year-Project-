@@ -194,6 +194,27 @@ object UPIIntentHandler {
     }
 
     /**
+     * Returns true ONLY for dynamic signed merchant checkout intents (contains both `sign=` and `tr=`
+     * and is not a static printed counter QR `mode=02`), which NPCI permits for automatic ACTION_VIEW launch.
+     */
+    fun isDirectIntentSupported(rawPayload: String): Boolean {
+        val trimmed = rawPayload.trim()
+        if (!trimmed.startsWith("upi://", ignoreCase = true) && !trimmed.contains("pa=", ignoreCase = true)) {
+            return false
+        }
+        val normalized = when {
+            trimmed.startsWith("upi://", ignoreCase = true) -> "upi://" + trimmed.substring(6)
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            else -> "upi://pay?$trimmed"
+        }
+        val parsed = Uri.parse(normalized)
+        val hasSign = !parsed.getQueryParameter("sign").isNullOrBlank()
+        val hasTxnRef = !parsed.getQueryParameter("tr").isNullOrBlank()
+        val mode = parsed.getQueryParameter("mode")?.trim()
+        return hasSign && hasTxnRef && mode != "02"
+    }
+
+    /**
      * Copies the verified payee VPA to the Android clipboard so the user can paste & pay
      * in Google Pay / PhonePe even if NPCI restricts third-party ACTION_VIEW intents for P2P/Static QRs.
      */
@@ -260,7 +281,7 @@ object UPIIntentHandler {
 
         // Unsigned / P2P / static QR: rebuild clean intent query with literal '@' and without camera-only flags
         val cleanParams = linkedMapOf<String, String>()
-        val allowedParams = listOf("pa", "pn", "mc", "tr", "tid", "am", "cu", "tn", "mam", "url")
+        val allowedParams = listOf("pa", "pn", "mc", "tr", "tid", "am", "cu", "tn", "mam", "url", "aid")
         for (key in allowedParams) {
             val valStr = parsed.getQueryParameter(key)?.trim()
             if (!valStr.isNullOrEmpty()) {

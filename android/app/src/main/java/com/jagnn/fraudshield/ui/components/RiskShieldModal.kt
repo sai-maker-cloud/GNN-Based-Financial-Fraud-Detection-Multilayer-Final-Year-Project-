@@ -82,24 +82,32 @@ fun RiskShieldModal(
             !hasPaymentQueryParam &&
             (payloadType == "URL" || payloadType == "PHISHING_URL" || UPIIntentHandler.isWebUrl(cleanPayload))
 
+    val canAutoLaunchIntent = remember(cleanPayload, isPureWebUrl) {
+        !isPureWebUrl && UPIIntentHandler.isDirectIntentSupported(cleanPayload)
+    }
+
     var autoLaunched by remember(response, cleanPayload) { mutableStateOf(false) }
 
-    // Trigger haptic feedback & auto-launch on safe, auto-blacklist on danger
+    // Trigger haptic feedback & smart auto-launch on safe, auto-blacklist on danger
     LaunchedEffect(response, cleanPayload) {
         when (decision) {
             "ALLOW" -> {
                 SoundVibrationHelper.vibrateSuccess(context)
                 if (!autoLaunched) {
                     autoLaunched = true
-                    // Brief visual confirmation delay (450ms) so user sees the green "Verified Safe" shield
-                    delay(450)
                     if (isPureWebUrl) {
+                        delay(450)
                         Toast.makeText(context, "✅ Verified Safe! Opening Browser...", Toast.LENGTH_SHORT).show()
                         UPIIntentHandler.launchSafeUrl(context, cleanPayload)
-                    } else {
+                        onDismiss()
+                    } else if (canAutoLaunchIntent) {
+                        delay(450)
                         launchUpiAction(cleanPayload)
+                        onDismiss()
+                    } else {
+                        // Static shop counter QR or personal P2P QR: copy VPA silently and avoid failing ACTION_VIEW auto-launch
+                        UPIIntentHandler.copyVpaToClipboard(context, cleanPayload)
                     }
-                    onDismiss()
                 }
             }
             "WARN" -> SoundVibrationHelper.vibrateWarning(context)
@@ -389,8 +397,8 @@ fun RiskShieldModal(
                                 color = Color.White
                             )
                         }
-                    } else {
-                        // SAFE PAYMENT (UPI or Payment URL): Provide Payment App & Browser Redirection
+                    } else if (canAutoLaunchIntent) {
+                        // SIGNED DYNAMIC PAYMENT INTENT: Direct 1-tap gateway redirection
                         Button(
                             onClick = {
                                 launchUpiAction(cleanPayload)
@@ -414,10 +422,43 @@ fun RiskShieldModal(
                                 color = Color.White
                             )
                         }
+                    } else {
+                        // STATIC SHOP STANDEE / PERSONAL QR: Avoid GPay Final-Pay decline; open GPay Home cleanly with VPA copied
+                        Button(
+                            onClick = {
+                                val copied = UPIIntentHandler.copyVpaToClipboard(context, cleanPayload)
+                                Toast.makeText(
+                                    context,
+                                    if (copied != null) "📋 Copied $copied — Paste UPI ID or Scan Verified QR in Google Pay"
+                                    else "✅ Verified Safe! Open Google Pay to complete payment.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                UPIIntentHandler.openUpiAppHome(context)
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp),
+                            shape = RoundedCornerShape(26.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ShieldGreen)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (extractedVpa != null) "Open Google Pay (UPI ID Copied)" else "Open Google Pay Safely",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White
+                            )
+                        }
 
-                        // If it's an HTTP payment URL, also offer direct browser checkout link
+                        Spacer(modifier = Modifier.height(10.dp))
+
                         if (cleanPayload.startsWith("http://", ignoreCase = true) || cleanPayload.startsWith("https://", ignoreCase = true)) {
-                            Spacer(modifier = Modifier.height(10.dp))
                             OutlinedButton(
                                 onClick = {
                                     UPIIntentHandler.launchSafeUrl(context, cleanPayload)
@@ -439,6 +480,33 @@ fun RiskShieldModal(
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
                                 )
                             }
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    launchUpiAction(cleanPayload)
+                                    onDismiss()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(24.dp)
+                            ) {
+                                Text(
+                                    text = "Try Direct UPI Intent (Other Apps)",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Done",
+                                style = MaterialTheme.typography.labelLarge
+                            )
                         }
                     }
                 }
