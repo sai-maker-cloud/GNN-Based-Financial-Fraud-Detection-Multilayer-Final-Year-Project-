@@ -35,6 +35,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.jagnn.fraudshield.R
+import com.jagnn.fraudshield.data.api.RetrofitClient
 import com.jagnn.fraudshield.data.model.MerchantDto
 import com.jagnn.fraudshield.data.repository.FraudRepository
 import com.jagnn.fraudshield.ui.theme.ShieldGreen
@@ -66,12 +67,18 @@ fun SettingsScreen(
     var shopQrOrVpaInput by remember { mutableStateOf("") }
     var isRegisteringShop by remember { mutableStateOf(false) }
     var registeredMerchants by remember { mutableStateOf<List<MerchantDto>>(emptyList()) }
+    var merchantSyncWarning by remember { mutableStateOf<String?>(null) }
 
     fun refreshMerchants(targetUrl: String = urlInput) {
         val repo = fraudRepository ?: return
         scope.launch {
             repo.fetchRegisteredMerchants(targetUrl).onSuccess { list ->
                 registeredMerchants = list
+                merchantSyncWarning = null
+            }.onFailure { err ->
+                if (err.localizedMessage?.contains("404") == true) {
+                    merchantSyncWarning = "Connected backend does not support Store Counter Guard yet (404). Redeploy Render from GitHub or use a local PC backend URL above."
+                }
             }
         }
     }
@@ -278,6 +285,11 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             FilterChip(
+                                selected = urlInput.trimEnd('/') == RetrofitClient.DEFAULT_BASE_URL.trimEnd('/'),
+                                onClick = { urlInput = RetrofitClient.DEFAULT_BASE_URL },
+                                label = { Text("Cloud") }
+                            )
+                            FilterChip(
                                 selected = urlInput == "http://10.251.156.185:8000/",
                                 onClick = { urlInput = "http://10.251.156.185:8000/" },
                                 label = { Text("Wi-Fi PC") }
@@ -298,7 +310,10 @@ fun SettingsScreen(
 
                         Button(
                             onClick = {
-                                onBackendUrlChange(urlInput)
+                                val cleanedUrl = urlInput.trim()
+                                urlInput = cleanedUrl
+                                onBackendUrlChange(cleanedUrl)
+                                refreshMerchants(cleanedUrl)
                                 Toast.makeText(context, "Backend URL Updated!", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -461,6 +476,22 @@ fun SettingsScreen(
                                     },
                                     label = { Text("Fill Demo Store") }
                                 )
+                            }
+
+                            if (merchantSyncWarning != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = merchantSyncWarning!!,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))

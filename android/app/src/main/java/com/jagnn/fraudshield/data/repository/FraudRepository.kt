@@ -107,6 +107,12 @@ class FraudRepository {
             val resp = api.registerMerchant(req)
             if (resp.isSuccessful && resp.body() != null) {
                 Result.success(resp.body()!!.message.ifBlank { "Store QR bound to GPS location!" })
+            } else if (resp.code() == 404) {
+                Result.failure(
+                    Exception(
+                        "Endpoint not found on server (404). The connected backend needs to be redeployed with the latest code, or switch Backend URL in Settings to your local server."
+                    )
+                )
             } else {
                 Result.failure(Exception("Registration failed (${resp.code()}): ${resp.errorBody()?.string() ?: "Server error"}"))
             }

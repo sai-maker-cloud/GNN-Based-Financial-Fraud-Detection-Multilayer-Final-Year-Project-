@@ -59,9 +59,9 @@ class QRAnalyzeRequest(BaseModel):
 
 class MerchantRegisterRequest(BaseModel):
     """Registers an authentic merchant counter QR at a physical store location."""
-    shop_name: str = Field(..., min_length=2, description="Human-readable shop or business name")
+    shop_name: Optional[str] = Field(None, description="Human-readable shop or business name (auto-extracted from raw_qr pn= if omitted)")
     official_vpa: Optional[str] = Field(None, description="Verified merchant UPI ID (pa=)")
-    raw_qr: Optional[str] = Field(None, description="Optional raw upi:// QR string to parse VPA and MCC from")
+    raw_qr: Optional[str] = Field(None, description="Optional raw upi:// QR string to parse VPA, name, and MCC from")
     mcc: Optional[str] = Field(None, description="4-digit Merchant Category Code (e.g. 5411)")
     latitude: float = Field(..., description="Physical store latitude")
     longitude: float = Field(..., description="Physical store longitude")

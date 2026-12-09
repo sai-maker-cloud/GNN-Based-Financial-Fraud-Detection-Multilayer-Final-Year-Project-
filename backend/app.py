@@ -375,6 +375,7 @@ async def register_merchant_qr(req: MerchantRegisterRequest):
     Binds an authentic shopkeeper QR VPA to the physical store's GPS coordinates.
     Detects QR sticker-overlay fraud if someone later pastes a foreign QR at the shop.
     """
+    shop_name = (req.shop_name or "").strip()
     vpa = (req.official_vpa or "").strip().lower()
     mcc = (req.mcc or "").strip()
 
@@ -384,6 +385,14 @@ async def register_merchant_qr(req: MerchantRegisterRequest):
             vpa = (route_info.get("payee_vpa") or "").strip().lower()
         if not mcc:
             mcc = (route_info.get("mcc") or "").strip()
+        if not shop_name:
+            shop_name = (route_info.get("payee_name") or "").strip()
+
+    if len(shop_name) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Shop name must be at least 2 characters (or included in raw_qr pn=)."
+        )
 
     if not vpa or "@" not in vpa:
         raise HTTPException(
@@ -398,7 +407,7 @@ async def register_merchant_qr(req: MerchantRegisterRequest):
         )
 
     merchant = db.register_merchant(
-        shop_name=req.shop_name,
+        shop_name=shop_name,
         official_vpa=vpa,
         mcc=mcc,
         latitude=req.latitude,
