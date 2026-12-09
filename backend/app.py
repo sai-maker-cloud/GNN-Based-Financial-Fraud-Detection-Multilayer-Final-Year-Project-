@@ -166,6 +166,13 @@ async def analyze_qr(request: QRAnalyzeRequest, background_tasks: BackgroundTask
 
             nearby_merchants = db.get_merchants_near(request.latitude, request.longitude)
             location_history = db.analyze_location_vpa_history(request.latitude, request.longitude, payee_vpa)
+            graph_context = db.get_transaction_graph_context(
+                payee_vpa=payee_vpa,
+                user_id=request.user_id,
+                device_fingerprint=request.device_fingerprint,
+                latitude=request.latitude,
+                longitude=request.longitude,
+            )
 
             gnn_res = gnn_svc.analyze_transaction(
                 payee_vpa=payee_vpa,
@@ -176,6 +183,7 @@ async def analyze_qr(request: QRAnalyzeRequest, background_tasks: BackgroundTask
                 is_merchant_qr=route_info.get("is_merchant_qr", False),
                 nearby_merchants=nearby_merchants,
                 location_history=location_history,
+                graph_context=graph_context,
             )
 
             # Risk Fusion:
@@ -251,6 +259,13 @@ async def analyze_qr(request: QRAnalyzeRequest, background_tasks: BackgroundTask
         payee_vpa = route_info.get("payee_vpa", "")
         nearby_merchants = db.get_merchants_near(request.latitude, request.longitude)
         location_history = db.analyze_location_vpa_history(request.latitude, request.longitude, payee_vpa)
+        graph_context = db.get_transaction_graph_context(
+            payee_vpa=payee_vpa,
+            user_id=request.user_id,
+            device_fingerprint=request.device_fingerprint,
+            latitude=request.latitude,
+            longitude=request.longitude,
+        )
 
         analysis_result = gnn_svc.analyze_transaction(
             payee_vpa=payee_vpa,
@@ -261,6 +276,7 @@ async def analyze_qr(request: QRAnalyzeRequest, background_tasks: BackgroundTask
             is_merchant_qr=route_info.get("is_merchant_qr", False),
             nearby_merchants=nearby_merchants,
             location_history=location_history,
+            graph_context=graph_context,
         )
         risk_score = analysis_result["risk_score"]
         confidence = analysis_result["confidence"]

@@ -312,6 +312,192 @@ class AuditDatabase:
             print(f"[Database Error] analyze_location_vpa_history failed: {e}")
             return {"total_safe_scans": 0}
 
+    @staticmethod
+    def _extract_qr_amount(raw_qr: Optional[str]) -> Optional[float]:
+        if not raw_qr:
+            return None
+        match = re.search(r"(?:^|[?&])(?:am|amount)=([0-9]+(?:\.[0-9]+)?)", raw_qr, re.IGNORECASE)
+        if not match:
+            return None
+        try:
+            return float(match.group(1))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _seconds_since_ts(ts_str: Optional[str]) -> float:
+        if not ts_str:
+            return 999999.0
+        try:
+            dt = datetime.strptime(str(ts_str).split(".")[0], "%Y-%m-%d %H:%M:%S")
+            diff = (datetime.utcnow() - dt).total_seconds()
+            return max(1.0, float(diff))
+        except Exception:
+            return 999999.0
+
+    def get_transaction_graph_context(
+        self,
+        payee_vpa: str,
+        user_id: Optional[str] = None,
+        device_fingerprint: Optional[str] = None,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        limit_neighbors: int = 12,
+    ) -> Dict[str, Any]:
+        """
+        Extracts real-time topological statistics and 2-hop historical scan neighbors
+        from `scan_audit_logs` to build the live 21-feature tensor and 12-relation
+        bipartite subgraph for JA-GNN forward inference.
+        """
+        clean_vpa = (payee_vpa or "").strip().lower()
+        clean_user = (user_id or "user_android_client").strip()
+        clean_dev = (device_fingerprint or "unknown_device").strip()
+        geo_cell = self._to_geo_cell(latitude, longitude)
+
+        context: Dict[str, Any] = {
+            "sender_id": clean_user,
+            "receiver_id": clean_vpa,
+            "device_id": clean_dev,
+            "location_id": geo_cell or "unknown_geo",
+            "sender_out_degree": 0,
+            "sender_in_degree": 0,
+            "sender_uniq_rec": 0,
+            "sender_avg_amount": None,
+            "time_since_last_sender_sec": 999999.0,
+            "receiver_in_degree": 0,
+            "receiver_out_degree": 0,
+            "receiver_uniq_send": 0,
+            "receiver_avg_amount": None,
+            "time_since_last_receiver_sec": 999999.0,
+            "receiver_blocked_count": 0,
+            "dev_send_cnt": 1,
+            "dev_rec_cnt": 1,
+            "neighbors": [],
+        }
+        if not clean_vpa:
+            return context
+
+        try:
+            with self.get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+
+                # 1. Sender stats (current user_id)
+                cursor.execute(
+                    """
+                    SELECT raw_qr, target_entity, created_at
+                    FROM scan_audit_logs
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT 100
+                    """,
+                    (clean_user,),
+                )
+                s_rows = cursor.fetchall()
+                if s_rows:
+                    context["sender_out_degree"] = len(s_rows)
+                    context["sender_uniq_rec"] = len({(r["target_entity"] or "").lower() for r in s_rows if r["target_entity"]})
+                    context["time_since_last_sender_sec"] = self._seconds_since_ts(s_rows[0]["created_at"])
+                    s_amts = [a for a in (self._extract_qr_amount(r["raw_qr"]) for r in s_rows) if a is not None]
+                    if s_amts:
+                        context["sender_avg_amount"] = sum(s_amts) / len(s_amts)
+
+                # 2. Receiver stats (scanned payee VPA)
+                cursor.execute(
+                    """
+                    SELECT user_id, device_fingerprint, raw_qr, decision, created_at
+                    FROM scan_audit_logs
+                    WHERE LOWER(target_entity) = ?
+                    ORDER BY created_at DESC
+                    LIMIT 100
+                    """,
+                    (clean_vpa,),
+                )
+                r_rows = cursor.fetchall()
+                if r_rows:
+                    context["receiver_in_degree"] = len(r_rows)
+                    context["receiver_uniq_send"] = len(
+                        {
+                            (r["device_fingerprint"] or r["user_id"] or "")
+                            for r in r_rows
+                            if (r["device_fingerprint"] or r["user_id"])
+                        }
+                    )
+                    context["time_since_last_receiver_sec"] = self._seconds_since_ts(r_rows[0]["created_at"])
+                    context["receiver_blocked_count"] = sum(
+                        1 for r in r_rows if (r["decision"] or "").upper() in ("BLOCK", "FRAUD")
+                    )
+                    r_amts = [a for a in (self._extract_qr_amount(r["raw_qr"]) for r in r_rows) if a is not None]
+                    if r_amts:
+                        context["receiver_avg_amount"] = sum(r_amts) / len(r_amts)
+
+                # Check if payee VPA ever appeared as a sender/initiator
+                cursor.execute(
+                    "SELECT COUNT(*) FROM scan_audit_logs WHERE LOWER(user_id) = ?",
+                    (clean_vpa,),
+                )
+                row_r_out = cursor.fetchone()
+                context["receiver_out_degree"] = int(row_r_out[0]) if row_r_out else 0
+
+                # 3. Device multiplexing stats
+                if clean_dev and clean_dev != "unknown_device":
+                    cursor.execute(
+                        """
+                        SELECT COUNT(DISTINCT user_id), COUNT(DISTINCT LOWER(target_entity))
+                        FROM scan_audit_logs
+                        WHERE device_fingerprint = ?
+                        """,
+                        (clean_dev,),
+                    )
+                    dev_row = cursor.fetchone()
+                    if dev_row:
+                        context["dev_send_cnt"] = max(int(dev_row[0] or 1), 1)
+                        context["dev_rec_cnt"] = max(int(dev_row[1] or 1), 1)
+
+                # 4. 2-Hop Neighborhood scans sharing VPA, user, device, or GPS geo-cell
+                clauses = ["LOWER(target_entity) = ?"]
+                params: List[Any] = [clean_vpa]
+                if clean_user:
+                    clauses.append("user_id = ?")
+                    params.append(clean_user)
+                if clean_dev and clean_dev != "unknown_device":
+                    clauses.append("device_fingerprint = ?")
+                    params.append(clean_dev)
+                if geo_cell:
+                    clauses.append("geo_cell = ?")
+                    params.append(geo_cell)
+
+                params.append(int(limit_neighbors))
+                cursor.execute(
+                    f"""
+                    SELECT user_id, device_fingerprint, raw_qr, target_entity,
+                           risk_score, decision, geo_cell, created_at
+                    FROM scan_audit_logs
+                    WHERE {' OR '.join(clauses)}
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                )
+                neighbor_rows = cursor.fetchall()
+                neighbors = []
+                for nr in neighbor_rows:
+                    neighbors.append({
+                        "sender_id": (nr["user_id"] or "user_android_client").strip(),
+                        "receiver_id": (nr["target_entity"] or clean_vpa).strip().lower(),
+                        "device_id": (nr["device_fingerprint"] or "unknown_device").strip(),
+                        "location_id": nr["geo_cell"] or "unknown_geo",
+                        "amount": self._extract_qr_amount(nr["raw_qr"]) or 250.0,
+                        "risk_score": float(nr["risk_score"] or 0.0),
+                        "decision": (nr["decision"] or "ALLOW").upper(),
+                        "seconds_ago": self._seconds_since_ts(nr["created_at"]),
+                    })
+                context["neighbors"] = neighbors
+        except Exception as e:
+            print(f"[Database Error] get_transaction_graph_context failed: {e}")
+
+        return context
+
     def block_entity(self, entity_id: str, entity_type: str = "UNKNOWN", risk_score: float = 1.0, reason: str = ""):
         """Explicitly records an entity into the permanent system hard blocklist."""
         clean_id = entity_id.strip().lower()
