@@ -517,6 +517,7 @@ class JAGNNInferenceService:
         is_gaming_or_crypto = mcc in ["7995", "6051", "6211"]
         has_urgent_prefix = any(w in clean_vpa for w in ["quick", "fast", "urgent", "lottery", "cash"])
         prior_blocks = int((graph_context or {}).get("receiver_blocked_count", 0))
+        meta["personal_p2p_qr"] = not is_merchant_qr
 
         if is_gaming_or_crypto and has_urgent_prefix:
             risk_score = max(raw_gnn_prob, 0.88)
@@ -529,24 +530,30 @@ class JAGNNInferenceService:
                 f"Blocked: JA-GNN flagged high-risk graph topology ({raw_gnn_prob*100:.1f}% risk, "
                 f"{meta.get('graph_nodes', 0)} graph nodes analyzed)."
             )
+        elif raw_gnn_prob >= 0.40:
+            risk_score = raw_gnn_prob
+            confidence = 0.86
+            meta["unverified_personal_qr"] = not is_merchant_qr
+            reason = (
+                f"Caution: JA-GNN detected elevated graph risk ({raw_gnn_prob*100:.1f}% across "
+                f"{meta.get('graph_nodes', 0)} nodes). Verify recipient '{display_payee}' before paying."
+            )
         elif has_urgent_prefix or (amount and amount > 25000):
             risk_score = max(raw_gnn_prob, 0.62)
             confidence = 0.85
-            reason = "Caution: Newly active account receiving high-value transfer. Verify recipient."
+            reason = "Caution: High-value or urgent-keyword transfer detected. Verify recipient before paying."
         elif not is_merchant_qr:
-            # Personal P2P QR without business Merchant Category Code (MCC) or merchant signature:
-            # Pause auto-launch and require user confirmation so pasted personal stickers cannot slip through!
-            risk_score = max(raw_gnn_prob, 0.45) if raw_gnn_prob < 0.74 else raw_gnn_prob
-            confidence = 0.86
-            meta["unverified_personal_qr"] = True
+            # Clean personal P2P QR (no registered shop mismatch, no geo anomaly, clean JA-GNN score < 0.40)
+            risk_score = raw_gnn_prob
+            confidence = 0.90
             reason = (
-                f"Caution — Personal Account QR: No merchant business code (MCC) found "
-                f"(JA-GNN score: {raw_gnn_prob*100:.1f}%). Confirm recipient '{display_payee}' matches the shopkeeper before paying."
+                f"Verified: Personal UPI QR '{display_payee}' cleared JA-GNN graph check "
+                f"(Risk: {risk_score*100:.1f}%, {meta.get('graph_nodes', 0)} nodes)."
             )
         else:
-            # Verified business QR structure (with MCC) + live JA-GNN graph score
-            risk_score = min(raw_gnn_prob, 0.35) if raw_gnn_prob < 0.74 else raw_gnn_prob
-            confidence = 0.91
+            # Verified business QR structure (with valid MCC) + live JA-GNN graph score
+            risk_score = raw_gnn_prob
+            confidence = 0.92
             reason = (
                 f"Verified: Business merchant QR & JA-GNN 2-hop graph clear "
                 f"(Score: {risk_score*100:.1f}%, {meta.get('graph_nodes', 0)} nodes)."

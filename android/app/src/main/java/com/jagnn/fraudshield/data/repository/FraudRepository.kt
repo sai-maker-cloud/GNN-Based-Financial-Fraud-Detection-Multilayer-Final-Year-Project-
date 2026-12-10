@@ -166,7 +166,7 @@ class FraudRepository {
         val lower = trimmed.lowercase()
 
         // 1. Reverse-collect UPI scam trap
-        if (lower.contains("mode=01") || lower.contains("mode=collect") || lower.startsWith("upi://collect")) {
+        if (lower.contains("mode=collect") || lower.startsWith("upi://collect") || lower.contains("intent=collect")) {
             return QRAnalyzeResponse(
                 decision = "BLOCK",
                 riskScore = 0.95f,
@@ -180,24 +180,41 @@ class FraudRepository {
         // 2. UPI / Payment payloads (upi:// or plain VPA)
         val isPlainVpa = !trimmed.contains("=") && trimmed.contains("@") && !trimmed.contains(" ") && !UPIIntentHandler.isWebUrl(trimmed)
         if (lower.startsWith("upi://") || isPlainVpa) {
-            val hasMerchantCode = lower.contains("mc=") || lower.contains("sign=") || lower.contains("orgid=")
-            val isKnownMerchant = lower.contains("sharma_kirana@icici") || lower.contains("dmart_retail@hdfc")
-            return if (hasMerchantCode || isKnownMerchant) {
-                QRAnalyzeResponse(
+            val params = if (lower.startsWith("upi://")) parseUpiParams(trimmed) else emptyMap()
+            val vpaLower = (params["pa"] ?: if (isPlainVpa) trimmed else "").lowercase()
+            val amountVal = params["am"]?.toDoubleOrNull()
+            val hasUrgentWord = listOf("quick", "fast", "urgent", "lottery", "cash", "mule").any { vpaLower.contains(it) }
+            val isKnownMule = vpaLower in setOf(
+                "rahul_kumar88@ybl", "fresh_mule77@okaxis", "quick_crypto_p2p@upi", "urgent_bill_collect@ibl"
+            )
+
+            return when {
+                isKnownMule -> QRAnalyzeResponse(
+                    decision = "BLOCK",
+                    riskScore = 0.92f,
+                    payloadType = "UPI",
+                    targetEntity = vpaLower,
+                    summaryReason = "On-device shield: Recipient matches known fraud mule registry.",
+                    reasons = listOf("Recipient VPA matches offline fraud syndicate blacklist."),
+                    clientAction = ClientActionDto(allowProceed = false, showWarning = false, warningMessage = "Known fraud mule blocked.")
+                )
+                hasUrgentWord || (amountVal != null && amountVal > 25000.0) -> QRAnalyzeResponse(
+                    decision = "WARN",
+                    riskScore = 0.62f,
+                    payloadType = "UPI",
+                    targetEntity = vpaLower.ifEmpty { null },
+                    summaryReason = "Offline Caution: High-value or urgent-keyword transfer. Verify recipient carefully.",
+                    reasons = listOf("High transfer amount or suspicious VPA token detected while backend is offline."),
+                    clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Verify recipient carefully before paying.")
+                )
+                else -> QRAnalyzeResponse(
                     decision = "ALLOW",
                     riskScore = 0.08f,
-                    payloadType = "UPI_PAY",
-                    reasons = listOf("Standard business merchant UPI payment intent verified."),
-                    clientAction = ClientActionDto(allowProceed = true, showWarning = false)
-                )
-            } else {
-                QRAnalyzeResponse(
-                    decision = "WARN",
-                    riskScore = 0.45f,
                     payloadType = "UPI",
-                    summaryReason = "Offline Caution — Personal Account QR: No merchant business code (MCC). Confirm shopkeeper name before paying.",
-                    reasons = listOf("No business Merchant Category Code (mc=) present. Verify this wasn't pasted over a shop QR."),
-                    clientAction = ClientActionDto(allowProceed = false, showWarning = true, warningMessage = "Unverified Personal QR: Verify recipient name matches the shopkeeper.")
+                    targetEntity = vpaLower.ifEmpty { null },
+                    summaryReason = "Verified Safe (Offline): Standard UPI QR with no anomalous parameters.",
+                    reasons = listOf("Standard UPI payment parameters verified on-device."),
+                    clientAction = ClientActionDto(allowProceed = true, showWarning = false)
                 )
             }
         }

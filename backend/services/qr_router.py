@@ -23,6 +23,8 @@ EMBEDDED_URL_REGEX = re.compile(
     re.IGNORECASE
 )
 
+PLAIN_VPA_REGEX = re.compile(r"^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9]{2,64}$")
+
 KNOWN_PAYMENT_DOMAINS = {
     "upiqr.in", "paytm.me", "p.paytm.me", "phon.pe", "phonepe.com",
     "gpay.app", "pay.google.com", "razorpay.me", "rzp.io",
@@ -109,7 +111,7 @@ class QRPayloadRouter:
         return {
             "payload_type": PayloadType.URL,
             "is_payment_url": is_payment_url,
-            "is_merchant_qr": bool(mcc) or bool(query_params.get("sign")) or bool(query_params.get("orgid")) or is_payment_domain,
+            "is_merchant_qr": (bool(mcc) and mcc != "0000") or bool(query_params.get("sign")) or bool(query_params.get("orgid")) or is_payment_domain,
             "target_entity": payee_vpa or domain,
             "url": url,
             "domain": domain,
@@ -136,7 +138,7 @@ class QRPayloadRouter:
         # CASE 2: NPCI UPI Payment Strings (upi://pay or upi://collect)
         elif scheme == "upi":
             path = parsed.netloc.lower() or parsed.path.lower()
-            query_params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            query_params = {k.lower(): v[0] for k, v in parse_qs(parsed.query).items()}
             warnings = []
 
             # Protocol Anomaly 1: Disguised Collect Request (Reverse-Charge Scam)
@@ -158,8 +160,9 @@ class QRPayloadRouter:
             payee_name = query_params.get("pn", "").strip()
             mcc = query_params.get("mc", "").strip()
             amount = query_params.get("am")
+            has_valid_mcc = bool(mcc) and mcc != "0000"
             has_merchant_sig = bool(query_params.get("sign") or query_params.get("orgid") or query_params.get("tid"))
-            is_merchant_qr = bool(mcc) or has_merchant_sig or (query_params.get("mode") == "02")
+            is_merchant_qr = has_valid_mcc or has_merchant_sig or (query_params.get("mode") == "02")
 
             return {
                 "payload_type": PayloadType.UPI,
@@ -181,8 +184,8 @@ class QRPayloadRouter:
             normalized_url = clean_text if clean_text.startswith(("http://", "https://")) else f"https://{clean_text}"
             return cls._dissect_url(normalized_url)
 
-        # CASE 4: Plain VPA string without upi:// scheme (e.g. merchant@icici)
-        elif "@" in clean_text and not " " in clean_text and "." in clean_text:
+        # CASE 4: Plain VPA string without upi:// scheme (e.g. merchant@icici or friend@okaxis)
+        elif PLAIN_VPA_REGEX.fullmatch(clean_text):
             return {
                 "payload_type": PayloadType.UPI,
                 "is_payment_url": False,
